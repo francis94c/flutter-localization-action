@@ -6,12 +6,12 @@ A GitHub Action that automatically translates Flutter ARB (Application Resource 
 
 - 🌍 Translate Flutter ARB files to any language
 - 🚀 **Multiple simultaneous translations** with comma-separated values
-- 🤖 Powered by Google Gemini 2.5 Flash for accurate translations
+- 🤖 Powered by Google Gemini with a configurable model
 - 📦 Easy to integrate into your CI/CD workflow
 - 🎯 Preserves ARB file structure and metadata
 - ⚡ Fast and efficient translation process
 - 🔄 Automatic batching for large language files (50 strings per batch)
-- 🔁 Built-in retry logic with exponential backoff
+- 🔁 Built-in retry logic with increasing delays
 - 📊 Progress tracking for batch operations
 
 ## Prerequisites
@@ -195,6 +195,50 @@ jobs:
 | `target_file`      | Path(s) where translated ARB files will be saved. Use comma-separated values for multiple files.            | Yes      | Single: `lib/l10n/app_es.arb`<br>Multiple: `lib/l10n/app_es.arb, lib/l10n/app_fr.arb` |
 | `target_lang_code` | Target language code(s). Use comma-separated values for multiple languages. Count must match `target_file`. | Yes      | Single: `es`<br>Multiple: `es, fr, de`                                                |
 | `gemini_api_key`   | Your Google Gemini API key                                                                                  | Yes      | `${{ secrets.GEMINI_API_KEY }}`                                                       |
+| `source_lang_code` | Optional language of the source text. Selects the named reference slot when Skevey is enabled. | No | `es` |
+| `parallel` | Translate target locales concurrently. Default is false. | No | `true` |
+| `llm_model` | Gemini model ID. Default is gemini-3.5-flash. | No | `gemini-3.5-flash` |
+| `batch_size` | Maximum number of strings per Gemini request. Default is 50. | No | `80` |
+| `skevey_api_url` | Base URL of the Skevey API. | No | `${{ vars.SKEVEY_API_URL }}` |
+| `skevey_project_id` | Skevey project ID. | No | `${{ vars.SKEVEY_PROJECT_ID }}` |
+| `skevey_api_key` | Skevey API key with read and write permissions. | No | `${{ secrets.SKEVEY_API_KEY }}` |
+
+## Optional Skevey caching
+
+Enable caching by passing all three Skevey inputs under `with:`. Use a Skevey project API key with read and write permissions. The action masks the key in GitHub Actions logs. The examples use `@YOUR_ACTION_REF` as a placeholder for the action revision containing this feature.
+
+```yaml
+- name: Translate ARB files with Skevey
+  uses: francis94c/flutter-localization-action@YOUR_ACTION_REF
+  with:
+    skevey_api_url: ${{ vars.SKEVEY_API_URL }}
+    skevey_project_id: ${{ vars.SKEVEY_PROJECT_ID }}
+    skevey_api_key: ${{ secrets.SKEVEY_API_KEY }}
+    source_file: lib/l10n/app_en.arb
+    target_file: lib/l10n/app_es.arb, lib/l10n/app_fr.arb
+    target_lang_code: es, fr
+    gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+```
+
+Omit `source_lang_code` to store source text in Skevey’s default slot. Use it when the source language is explicitly known and should occupy a named source variant. The action reads the declaration directly and can handle source text in any language. With caching enabled, requesting the declared source locale as a target copies the source messages into that output.
+
+```yaml
+- name: Translate from a declared Spanish source
+  uses: francis94c/flutter-localization-action@YOUR_ACTION_REF
+  with:
+    skevey_api_url: ${{ vars.SKEVEY_API_URL }}
+    skevey_project_id: ${{ vars.SKEVEY_PROJECT_ID }}
+    skevey_api_key: ${{ secrets.SKEVEY_API_KEY }}
+    source_file: lib/l10n/template.arb
+    source_lang_code: es
+    target_file: lib/l10n/app_fr.arb, lib/l10n/app_es.arb
+    target_lang_code: fr, es
+    gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+```
+
+Skevey stores the source strings and verified translations. The cache is scoped to the consuming repository, source path, Gemini model, prompt version, and source slot. The action only sends missing or stale messages to Gemini and can recreate missing target files from verified cache values. Each locale file requires complete verified values before it is written. A failed locale can be retried using the successfully persisted values from the previous run.
+
+With all three Skevey inputs omitted or empty, the action follows the regular full translation path. Partial configuration and Skevey API errors fail the run.
 
 ## Supported Language Codes
 
@@ -216,14 +260,14 @@ The action supports all language codes that Gemini API supports, including but n
 ## How It Works
 
 1. The action reads your source ARB file (typically `app_en.arb`)
-2. Extracts all translatable string values
+2. Extracts string values
 3. Splits strings into batches (50 per batch) for large files
 4. Sends each batch to Google Gemini API for translation
 5. Receives translated strings in the target language(s)
-6. Retries failed batches automatically (up to 3 times)
+6. Retries failed batches up to three times, after 2, 4, and 6 seconds
 7. Reconstructs ARB file(s) with translated values while preserving metadata
 8. Saves the translated file(s) to the specified target path(s)
-9. If multiple languages specified, processes each language sequentially
+9. Processes target languages sequentially by default. Set `parallel: true` to process languages concurrently.
 
 ## ARB File Structure
 
@@ -246,7 +290,7 @@ The action preserves the structure of your ARB files, including metadata. Here's
 
 ```json
 {
-  "@@locale": "en",
+  "@@locale": "es",
   "app_title": "Mi Aplicación",
   "@app_title": {
     "description": "The title of the application"
@@ -309,10 +353,12 @@ The action preserves the structure of your ARB files, including metadata. Here's
 
 - The action automatically batches translations (50 strings per batch)
 - Check GitHub Actions logs to see batch progress
-- Failed batches are retried with exponential backoff
+- Failed batches are retried with increasing delays
 - Consider splitting very large ARB files into smaller modules
 
 ## Contributing
+
+Run `npm test` for mocked Action tests. Run `npm run build` after editing the implementation to update the checked-in bundle.
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 

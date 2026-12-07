@@ -5,7 +5,8 @@
   "description": "Translate Flutter ARB files using Gemini API",
   "main": "index.js",
   "scripts": {
-    "build": "ncc build index.js -o dist"
+    "build": "ncc build index.js -o dist",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "axios": "^1.13.4",

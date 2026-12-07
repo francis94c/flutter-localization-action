@@ -1,5 +1,7 @@
 import fs from 'fs';
 import axios from 'axios';
+import { configureSkevey, translateWithSkevey } from './skevey.js';
+import { placeholderSignature } from './placeholders.js';
 
 const BATCH_SIZE = parseInt(process.env.INPUT_BATCH_SIZE || '50', 10); // Process X strings per batch
 const MAX_RETRIES = 3;
@@ -36,17 +38,23 @@ function parseJsonResponse(text) {
 }
 
 // Translate a batch with retry logic
-async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, retryCount = 0) {
+async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, options, retryCount = 0) {
   try {
     console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Translating ${batch.length} strings...`);
 
+    const sourceLanguage = options?.sourceVariant
+      ? `source language code '${options.sourceVariant}'`
+      : 'their original language';
+    const instructions = options?.validate
+      ? 'Preserve ICU argument names, types, and syntax. Translate the human-readable text in plural and select branches.'
+      : 'Leave anything inside curly braces in the original language.';
     const response = await axios.post(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         contents: [
           {
             parts: [{
-              text: `Translate the following English texts to language code '${targetLangCode}' as a JSON array: ${JSON.stringify(batch)}. respond with just the array, no extra strings, no formatting, leave anything inside a curly braces in the original language.`,
+              text: `Translate the following texts from ${sourceLanguage} to language code '${targetLangCode}' as a JSON array: ${JSON.stringify(batch)}. respond with just the array, no extra strings, no formatting, ${instructions}`,
             }],
           },
         ],
@@ -60,27 +68,37 @@ async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalB
     const translatedValues = parseJsonResponse(responseText);
 
     if (!Array.isArray(translatedValues) || translatedValues.length !== batch.length) {
-      throw new Error(`Translation response invalid: expected ${batch.length} translations, got ${translatedValues.length}`);
+      throw new Error('Translation response has an unexpected number of values.');
+    }
+
+    if (options?.validate && translatedValues.some((value, index) => {
+      if (typeof value !== 'string') {
+        return true;
+      }
+      const signature = placeholderSignature(value);
+      return signature === null || signature !== placeholderSignature(batch[index]);
+    })) {
+      throw new Error('Translation response has invalid strings or placeholders.');
     }
 
     console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] ✓ Successfully translated`);
     return translatedValues;
 
-  } catch (error) {
+  } catch {
     if (retryCount < MAX_RETRIES) {
       const delay = RETRY_DELAY * (retryCount + 1);
-      console.warn(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed: ${error.message}`);
+      console.warn(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed: invalid response or request failure`);
       console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Retrying in ${delay / 1000}s... (Attempt ${retryCount + 1}/${MAX_RETRIES})`);
       await sleep(delay);
-      return translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, retryCount + 1);
+      return translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, options, retryCount + 1);
     } else {
-      throw new Error(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed after ${MAX_RETRIES} retries: ${error.message}`);
+      throw new Error(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed after ${MAX_RETRIES} retries: invalid response or request failure`);
     }
   }
 }
 
 // Translate to a single target
-async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, originalValues, originalKeys, model) {
+async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, originalValues, originalKeys, model, sourceVariant) {
   console.log(`\nTranslating to ${targetLangCode} → ${targetFile}`);
 
   // Split into batches
@@ -100,7 +118,8 @@ async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, or
       apiKey,
       i + 1,
       totalBatches,
-      model
+      model,
+      { sourceVariant }
     );
     allTranslations.push(...translatedBatch);
 
@@ -128,6 +147,8 @@ async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, or
 
 async function run() {
   try {
+    const request = configureSkevey(process.env);
+    const sourceVariant = process.env.INPUT_SOURCE_LANG_CODE?.trim() || undefined;
     const sourceFile = process.env.INPUT_SOURCE_FILE;
     const targetFileInput = process.env.INPUT_TARGET_FILE;
     const targetLangCodeInput = process.env.INPUT_TARGET_LANG_CODE;
@@ -156,7 +177,24 @@ async function run() {
     console.log(`Mode: ${parallel ? 'Parallel' : 'Sequential'}`);
 
     // Load and parse source ARB file once
-    const arbData = JSON.parse(fs.readFileSync(sourceFile, 'utf-8'));
+    const sourceText = fs.readFileSync(sourceFile, 'utf-8');
+    let arbData;
+    try {
+      arbData = JSON.parse(sourceText);
+    } catch {
+      throw new Error('Source ARB is not valid JSON.');
+    }
+
+    if (request) {
+      await translateWithSkevey({
+        request, sourceFile, sourceText, arbData, targetFiles, targetLangCodes,
+        sourceVariant, model: llmModel, parallel, batchSize: BATCH_SIZE, chunkArray, sleep,
+        translateBatch: (batch, variant, number, total) =>
+          translateBatch(batch, variant, apiKey, number, total, llmModel, { sourceVariant, validate: true }),
+      });
+      console.log('All translations completed successfully.');
+      return;
+    }
 
     // Extract only string values
     const originalValues = Object.values(arbData).filter(v => typeof v === 'string');
@@ -176,7 +214,8 @@ async function run() {
           arbData,
           originalValues,
           originalKeys,
-          llmModel
+          llmModel,
+          sourceVariant
         )
       );
 
@@ -191,7 +230,8 @@ async function run() {
           arbData,
           originalValues,
           originalKeys,
-          llmModel
+          llmModel,
+          sourceVariant
         );
 
         // Delay between languages to avoid rate limiting

@@ -13889,7 +13889,382 @@ axios.default = axios;
 // this module should only have a default export
 /* harmony default export */ const lib_axios = (axios);
 
+;// CONCATENATED MODULE: external "node:crypto"
+const external_node_crypto_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:crypto");
+;// CONCATENATED MODULE: external "node:fs"
+const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
+;// CONCATENATED MODULE: external "node:path"
+const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
+;// CONCATENATED MODULE: ./skevey.js
+
+
+
+
+
+const PROMPT_VERSION = '1';
+const HASH = /^sha256-typed-v1:[a-f0-9]{64}$/;
+const CONFLICT_RETRIES = 3;
+
+function configureSkevey(env) {
+  const { INPUT_SKEVEY_API_URL: url, INPUT_SKEVEY_PROJECT_ID: project, INPUT_SKEVEY_API_KEY: key } = env;
+  if ([url, project, key].every(value => value === undefined || value === '')) {
+    return;
+  }
+  if (key) {
+    console.log('::add-mask::' + key.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A'));
+  }
+  if (![url, project, key].every(value => value?.trim())) {
+    throw new Error('Provide skevey_api_url, skevey_project_id, and skevey_api_key together.');
+  }
+
+  return async (operation, body) => {
+    const endpoint = `${url.replace(/\/+$/, '')}/v1/projects/${encodeURIComponent(project)}/kv/batch/${operation}`;
+    let response;
+    try {
+      response = await lib_axios.post(endpoint, body, {
+        headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+        timeout: 30000,
+        maxRedirects: 0,
+        validateStatus: () => true,
+      });
+    } catch {
+      throw new Error(`Skevey ${operation} request failed.`);
+    }
+    return response;
+  };
+}
+
+// Groups are indivisible for mutations. Count the serialized envelope, separators,
+// and UTF-8 bytes exactly, without serializing the whole batch for each item.
+function* batches(groups, field, options, maxItems, maxBytes) {
+  const overhead = Buffer.byteLength(JSON.stringify({ ...options, [field]: [] }));
+  let items = [];
+  let bytes = overhead;
+  for (const group of groups) {
+    const size = group.reduce((total, item) => total + Buffer.byteLength(JSON.stringify(item)), group.length - 1);
+    if (size + overhead > maxBytes || group.length > maxItems) {
+      throw new Error(`A Skevey ${field} group exceeds the request limits.`);
+    }
+    if (items.length && (items.length + group.length > maxItems || bytes + size + 1 > maxBytes)) {
+      yield items;
+      items = [];
+      bytes = overhead;
+    }
+    bytes += size + (items.length ? 1 : 0);
+    items.push(...group);
+  }
+  if (items.length) {
+    yield items;
+  }
+}
+
+function httpFailure(operation, status) {
+  return new Error(`Skevey ${operation} failed (HTTP ${status}).`);
+}
+
+async function compare(request, entries, variants, sourceVariant) {
+  const options = {
+    required_variants: variants,
+    include_cached_values: true,
+    ...(sourceVariant && { reference_variant: sourceVariant }),
+  };
+  const rows = new Map();
+  async function read(entries) {
+    const { status, data } = await request('compare', { ...options, entries });
+    if (entries.length > 1 && (status === 413 || (status === 503 && data?.error?.code === 'comparison_deadline'))) {
+      const middle = Math.floor(entries.length / 2);
+      await read(entries.slice(0, middle));
+      await read(entries.slice(middle));
+      return;
+    }
+    if (status !== 200) {
+      throw httpFailure('compare', status);
+    }
+    const expected = new Set(entries.map(entry => entry.key));
+    if (!Array.isArray(data?.entries) || data.entries.length !== expected.size) {
+      throw new Error('Invalid Skevey comparison response.');
+    }
+    for (const row of data.entries) {
+      if (!expected.delete(row?.key) || !HASH.test(row.reference_hash)
+        || !(row.observed_reference?.missing === true || HASH.test(row.observed_reference?.hash))
+        || !Array.isArray(row.required_variants)
+        || row.required_variants.some(variant => !variants.includes(variant))) {
+        throw new Error('Invalid Skevey comparison row.');
+      }
+      for (const variant of variants) {
+        if (row.required_variants.includes(variant)) {
+          continue;
+        }
+        const cached = Object.hasOwn(row.cached_values ?? {}, variant) && row.cached_values[variant];
+        if (row.observed_reference.hash !== row.reference_hash || typeof cached?.value !== 'string'
+          || cached.data_type !== 'string' || cached.reference?.hash !== row.reference_hash
+          || cached.reference?.variant !== sourceVariant) {
+          throw new Error('Invalid verified value in Skevey comparison.');
+        }
+      }
+      rows.set(row.key, row);
+    }
+  }
+  for (const batch of batches(entries.map(entry => [entry]), 'entries', options,
+    Math.min(5000, Math.floor(100000 / Math.max(1, variants.length))), 8 * 1024 ** 2)) {
+    await read(batch);
+  }
+  return rows;
+}
+
+function mutations(message, sourceVariant) {
+  const { entry, row, generated } = message;
+  const reference = { ...(sourceVariant && { variant: sourceVariant }), hash: row.reference_hash };
+  const items = row.required_variants.filter(variant => generated.has(variant)).map(variant => ({
+    key: entry.key,
+    variant,
+    value: generated.get(variant),
+    reference,
+  }));
+  if (items.length && row.observed_reference.hash !== row.reference_hash) {
+    items.unshift({
+      ...entry,
+      ...(sourceVariant && { variant: sourceVariant }),
+      if_reference: row.observed_reference,
+    });
+  }
+  return items;
+}
+
+async function persist(request, messages, variants, sourceVariant) {
+  const failures = [];
+  let pending = messages;
+  for (let attempt = 0; pending.length; attempt++) {
+    const conflicts = new Map();
+    const byKey = new Map(pending.map(message => [message.entry.key, message]));
+    const groups = pending.map(message => mutations(message, sourceVariant)).filter(group => group.length);
+    for (const items of batches(groups, 'items', {}, 100, 2 * 1024 ** 2)) {
+      const { status, data } = await request('set', { items });
+      if (status !== 200) {
+        throw httpFailure('set', status);
+      }
+      if (!Array.isArray(data?.items) || data.items.length !== items.length) {
+        throw new Error('Invalid Skevey mutation receipt count.');
+      }
+      const failedKeys = new Set();
+      items.forEach((item, index) => {
+        const receipt = data.items[index];
+        if (receipt?.ok === true && ['changed', 'unchanged'].includes(receipt.result?.status)) {
+          return;
+        }
+        failedKeys.add(item.key);
+        if (receipt?.ok === false && receipt.error?.code === 'reference_conflict') {
+          const message = byKey.get(item.key);
+          message.verified.clear();
+          conflicts.set(item.key, message);
+        } else {
+          failures.push('Skevey returned a failed or invalid mutation receipt.');
+        }
+      });
+      for (const item of items) {
+        if (item.reference && !failedKeys.has(item.key)) {
+          byKey.get(item.key).verified.set(item.variant, item.value);
+        }
+      }
+    }
+    if (attempt === CONFLICT_RETRIES) {
+      if (conflicts.size) {
+        failures.push('Skevey reference conflict retry limit reached.');
+      }
+      break;
+    }
+    pending = [...conflicts.values()];
+    if (pending.length) {
+      const rows = await compare(request, pending.map(message => message.entry), variants, sourceVariant);
+      for (const message of pending) {
+        const row = rows.get(message.entry.key);
+        if (row.reference_hash !== message.row.reference_hash) {
+          message.generated.clear();
+          failures.push('Skevey returned a different source fingerprint during conflict recovery.');
+        }
+        message.row = row;
+        useHits(message, variants);
+      }
+    }
+  }
+  return failures;
+}
+
+function useHits(message, variants) {
+  message.verified.clear();
+  for (const variant of variants) {
+    if (!message.row.required_variants.includes(variant)) {
+      message.verified.set(variant, message.row.cached_values[variant].value);
+    }
+  }
+}
+
+async function translateWithSkevey({
+  request, sourceFile, sourceText, arbData, targetFiles, targetLangCodes,
+  sourceVariant, model, parallel, batchSize, chunkArray, sleep, translateBatch,
+}) {
+  const variants = [...new Set(targetLangCodes)].filter(variant => variant !== sourceVariant);
+  if (variants.length > 50 || !Number.isInteger(batchSize) || batchSize <= 0) {
+    throw new Error('Skevey mode requires at most 50 target variants and a positive batch size.');
+  }
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+  const repository = process.env.GITHUB_REPOSITORY
+    ? [process.env.GITHUB_SERVER_URL || 'https://github.com', process.env.GITHUB_REPOSITORY]
+    : [workspace];
+  const scope = [repository, external_node_path_namespaceObject.relative(workspace, sourceFile).split(external_node_path_namespaceObject.sep).join('/'),
+    model, PROMPT_VERSION, sourceVariant ?? null];
+  const messages = Object.entries(arbData)
+    .filter(([key, value]) => key !== '@@locale' && typeof value === 'string')
+    .map(([key, value]) => ({
+      arbKey: key,
+      entry: { key: 'flutter-l10n:' + (0,external_node_crypto_namespaceObject.createHash)('sha256').update(JSON.stringify([...scope, key])).digest('hex'), value },
+      verified: new Map(),
+      generated: new Map(),
+    }));
+
+  const failures = [];
+  if (variants.length && messages.length) {
+    const rows = await compare(request, messages.map(message => message.entry), variants, sourceVariant);
+    for (const message of messages) {
+      message.row = rows.get(message.entry.key);
+      useHits(message, variants);
+    }
+    async function translateVariant(variant) {
+      const needed = messages.filter(message => message.row.required_variants.includes(variant));
+      const chunks = chunkArray(needed, batchSize);
+      for (const [index, chunk] of chunks.entries()) {
+        try {
+          const values = await translateBatch(chunk.map(message => message.entry.value),
+            variant, index + 1, chunks.length);
+          chunk.forEach((message, i) => message.generated.set(variant, values[i]));
+        } catch {
+          failures.push(`Translation failed for ${variant}, batch ${index + 1}.`);
+        }
+        if (index + 1 < chunks.length) {
+          await sleep(500);
+        }
+      }
+    }
+    if (parallel) {
+      await Promise.all(variants.map(translateVariant));
+    } else {
+      for (const [index, variant] of variants.entries()) {
+        await translateVariant(variant);
+        if (index + 1 < variants.length && variants.slice(index + 1).some(next =>
+          messages.some(message => message.row.required_variants.includes(next)))) {
+          await sleep(1000);
+        }
+      }
+    }
+    try {
+      failures.push(...await persist(request, messages, variants, sourceVariant));
+    } catch (error) {
+      failures.push(error.message);
+    }
+  }
+
+  for (const [index, target] of targetFiles.entries()) {
+    const variant = targetLangCodes[index];
+    if (variant !== sourceVariant && messages.some(message => !message.verified.has(variant))) {
+      failures.push(`No complete verified output for ${variant}.`);
+      continue;
+    }
+    const output = { ...arbData };
+    for (const message of messages) {
+      output[message.arbKey] = variant === sourceVariant ? message.entry.value : message.verified.get(variant);
+    }
+    if (typeof output['@@locale'] === 'string') {
+      output['@@locale'] = variant;
+    }
+    const content = JSON.stringify(output, null, 2);
+    if (external_node_fs_namespaceObject.readFileSync(sourceFile, 'utf8') !== sourceText) {
+      throw new Error('Source ARB changed during translation.');
+    }
+    try {
+      if (!external_node_fs_namespaceObject.existsSync(target) || external_node_fs_namespaceObject.readFileSync(target, 'utf8') !== content) {
+        external_node_fs_namespaceObject.writeFileSync(target, content);
+      }
+    } catch {
+      failures.push(`Could not write the target ARB for ${variant}.`);
+    }
+  }
+  if (failures.length) {
+    throw new Error([...new Set(failures)].join(' '));
+  }
+}
+
+;// CONCATENATED MODULE: ./placeholders.js
+// Walk ICU argument headers and option bodies separately, so a plural branch
+// like "one {Item}" is text while "one {{name}}" contains an argument.
+function placeholderSignature(value) {
+  const found = [];
+  let cursor = 0;
+
+  function read(pattern) {
+    const match = pattern.exec(value.slice(cursor));
+    if (match) {
+      cursor += match[0].length;
+    }
+    return match;
+  }
+
+  function message(nested) {
+    while (cursor < value.length) {
+      if (read(/^(?:''|'[{}#](?:''|[^'])*')/u)) {
+        continue;
+      }
+      const char = value[cursor++];
+      if (char === '}' && nested) {
+        return true;
+      }
+      if (char === '{' && !argument()) {
+        return false;
+      }
+      if (char === '}') {
+        return false;
+      }
+    }
+    return !nested;
+  }
+
+  function argument() {
+    const header = read(/^\s*([^\s{},]+)\s*(?:\}|,\s*([^\s{},]+)\s*)/u);
+    if (!header) {
+      return false;
+    }
+    const [, name, type] = header;
+    found.push(JSON.stringify([name, type ?? null]));
+    if (!type) {
+      return true;
+    }
+    if (!['plural', 'selectordinal', 'select'].includes(type)) {
+      return Boolean(read(/^(?:,[^{}]*)?\}/u));
+    }
+    if (!read(/^,\s*(?:offset:\s*\d+\s*)?/u)) {
+      return false;
+    }
+    const selectors = [];
+    while (!read(/^\s*\}/u)) {
+      const option = read(/^\s*([^\s{},]+)\s*\{/u);
+      if (!option || !message(true)) {
+        return false;
+      }
+      // Explicit numeric branches and select keys are semantic. Locale-specific
+      // plural categories can differ across languages.
+      if (type === 'select' || option[1].startsWith('=') || option[1] === 'other') {
+        selectors.push(option[1]);
+      }
+    }
+    found.push(JSON.stringify([name, type, selectors.sort()]));
+    return selectors.includes('other');
+  }
+
+  return message(false) ? JSON.stringify(found.sort()) : null;
+}
+
 ;// CONCATENATED MODULE: ./index.js
+
+
 
 
 
@@ -13928,17 +14303,23 @@ function parseJsonResponse(text) {
 }
 
 // Translate a batch with retry logic
-async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, retryCount = 0) {
+async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, options, retryCount = 0) {
   try {
     console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Translating ${batch.length} strings...`);
 
+    const sourceLanguage = options?.sourceVariant
+      ? `source language code '${options.sourceVariant}'`
+      : 'their original language';
+    const instructions = options?.validate
+      ? 'Preserve ICU argument names, types, and syntax. Translate the human-readable text in plural and select branches.'
+      : 'Leave anything inside curly braces in the original language.';
     const response = await lib_axios.post(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         contents: [
           {
             parts: [{
-              text: `Translate the following English texts to language code '${targetLangCode}' as a JSON array: ${JSON.stringify(batch)}. respond with just the array, no extra strings, no formatting, leave anything inside a curly braces in the original language.`,
+              text: `Translate the following texts from ${sourceLanguage} to language code '${targetLangCode}' as a JSON array: ${JSON.stringify(batch)}. respond with just the array, no extra strings, no formatting, ${instructions}`,
             }],
           },
         ],
@@ -13952,27 +14333,37 @@ async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalB
     const translatedValues = parseJsonResponse(responseText);
 
     if (!Array.isArray(translatedValues) || translatedValues.length !== batch.length) {
-      throw new Error(`Translation response invalid: expected ${batch.length} translations, got ${translatedValues.length}`);
+      throw new Error('Translation response has an unexpected number of values.');
+    }
+
+    if (options?.validate && translatedValues.some((value, index) => {
+      if (typeof value !== 'string') {
+        return true;
+      }
+      const signature = placeholderSignature(value);
+      return signature === null || signature !== placeholderSignature(batch[index]);
+    })) {
+      throw new Error('Translation response has invalid strings or placeholders.');
     }
 
     console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] ✓ Successfully translated`);
     return translatedValues;
 
-  } catch (error) {
+  } catch {
     if (retryCount < MAX_RETRIES) {
       const delay = RETRY_DELAY * (retryCount + 1);
-      console.warn(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed: ${error.message}`);
+      console.warn(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed: invalid response or request failure`);
       console.log(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Retrying in ${delay / 1000}s... (Attempt ${retryCount + 1}/${MAX_RETRIES})`);
       await sleep(delay);
-      return translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, retryCount + 1);
+      return translateBatch(batch, targetLangCode, apiKey, batchNumber, totalBatches, model, options, retryCount + 1);
     } else {
-      throw new Error(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed after ${MAX_RETRIES} retries: ${error.message}`);
+      throw new Error(`[${targetLangCode.toUpperCase()}] [Batch ${batchNumber}/${totalBatches}] Failed after ${MAX_RETRIES} retries: invalid response or request failure`);
     }
   }
 }
 
 // Translate to a single target
-async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, originalValues, originalKeys, model) {
+async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, originalValues, originalKeys, model, sourceVariant) {
   console.log(`\nTranslating to ${targetLangCode} → ${targetFile}`);
 
   // Split into batches
@@ -13992,7 +14383,8 @@ async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, or
       apiKey,
       i + 1,
       totalBatches,
-      model
+      model,
+      { sourceVariant }
     );
     allTranslations.push(...translatedBatch);
 
@@ -14020,6 +14412,8 @@ async function translateToTarget(targetFile, targetLangCode, apiKey, arbData, or
 
 async function run() {
   try {
+    const request = configureSkevey(process.env);
+    const sourceVariant = process.env.INPUT_SOURCE_LANG_CODE?.trim() || undefined;
     const sourceFile = process.env.INPUT_SOURCE_FILE;
     const targetFileInput = process.env.INPUT_TARGET_FILE;
     const targetLangCodeInput = process.env.INPUT_TARGET_LANG_CODE;
@@ -14048,7 +14442,24 @@ async function run() {
     console.log(`Mode: ${parallel ? 'Parallel' : 'Sequential'}`);
 
     // Load and parse source ARB file once
-    const arbData = JSON.parse(external_fs_.readFileSync(sourceFile, 'utf-8'));
+    const sourceText = external_fs_.readFileSync(sourceFile, 'utf-8');
+    let arbData;
+    try {
+      arbData = JSON.parse(sourceText);
+    } catch {
+      throw new Error('Source ARB is not valid JSON.');
+    }
+
+    if (request) {
+      await translateWithSkevey({
+        request, sourceFile, sourceText, arbData, targetFiles, targetLangCodes,
+        sourceVariant, model: llmModel, parallel, batchSize: BATCH_SIZE, chunkArray, sleep,
+        translateBatch: (batch, variant, number, total) =>
+          translateBatch(batch, variant, apiKey, number, total, llmModel, { sourceVariant, validate: true }),
+      });
+      console.log('All translations completed successfully.');
+      return;
+    }
 
     // Extract only string values
     const originalValues = Object.values(arbData).filter(v => typeof v === 'string');
@@ -14068,7 +14479,8 @@ async function run() {
           arbData,
           originalValues,
           originalKeys,
-          llmModel
+          llmModel,
+          sourceVariant
         )
       );
 
@@ -14083,7 +14495,8 @@ async function run() {
           arbData,
           originalValues,
           originalKeys,
-          llmModel
+          llmModel,
+          sourceVariant
         );
 
         // Delay between languages to avoid rate limiting

@@ -6,8 +6,11 @@ branding:
   color: blue
 inputs:
   source_file:
-    description: 'Path to the source ARB file (English).'
+    description: 'Path to the source ARB file.'
     required: true
+  source_lang_code:
+    description: 'Optional source language code. With Skevey this selects the named source slot.'
+    required: false
   target_file:
     description: 'Path to output translated ARB file.'
     required: true
@@ -17,6 +20,15 @@ inputs:
   gemini_api_key:
     description: 'Gemini API key'
     required: true
+  skevey_api_url:
+    description: 'Base URL for the optional Skevey translation cache.'
+    required: false
+  skevey_project_id:
+    description: 'Project ID for the optional Skevey translation cache.'
+    required: false
+  skevey_api_key:
+    description: 'API key with read and write access to the Skevey project.'
+    required: false
   parallel:
     description: 'Translate multiple languages in parallel (default: false)'
     required: false
