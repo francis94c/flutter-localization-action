@@ -77,17 +77,20 @@ test('default slot, filtered indexing, fully cached rebuild and identical output
   assert.equal(fs.statSync(action.file('fr.arb')).mtimeMs, 100000);
 });
 
-test('named source slot and source locale output', t => {
+test('declared source language uses the default slot and copies the source locale', t => {
   const action = scenario(t, { locales: ['fr', 'es'] });
   const result = action.run({}, { INPUT_SOURCE_LANG_CODE: 'es' });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.calls[0].body.required_variants, ['fr']);
-  assert.equal(result.calls[0].body.reference_variant, 'es');
+  assert.equal(Object.hasOwn(result.calls[0].body, 'reference_variant'), false);
   const set = result.calls.find(call => call.operation === 'set').body.items;
-  assert.equal(set[0].variant, 'es');
-  assert.equal(set[1].reference.variant, 'es');
+  assert.equal(Object.hasOwn(set[0], 'variant'), false);
+  assert.deepEqual(Object.keys(set[1].reference), ['hash']);
   assert.match(result.gemini[0].prompt, /source language code 'es'/);
   assert.deepEqual(action.output('es'), source);
+  const rerun = action.run({}, { INPUT_SOURCE_LANG_CODE: 'es' });
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.deepEqual(rerun.calls.map(call => call.operation), ['compare']);
 });
 
 test('interrupted run retains successful locale and retries only the missing variant', t => {

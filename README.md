@@ -195,7 +195,7 @@ jobs:
 | `target_file`      | Path(s) where translated ARB files will be saved. Use comma-separated values for multiple files.            | Yes      | Single: `lib/l10n/app_es.arb`<br>Multiple: `lib/l10n/app_es.arb, lib/l10n/app_fr.arb` |
 | `target_lang_code` | Target language code(s). Use comma-separated values for multiple languages. Count must match `target_file`. | Yes      | Single: `es`<br>Multiple: `es, fr, de`                                                |
 | `gemini_api_key`   | Your Google Gemini API key                                                                                  | Yes      | `${{ secrets.GEMINI_API_KEY }}`                                                       |
-| `source_lang_code` | Optional language of the source text. Selects the named reference slot when Skevey is enabled. | No | `es` |
+| `source_lang_code` | Optional language of the source text. | No | `es` |
 | `parallel` | Translate target locales concurrently. Default is false. | No | `true` |
 | `llm_model` | Gemini model ID. Default is gemini-3.5-flash. | No | `gemini-3.5-flash` |
 | `batch_size` | Maximum number of strings per Gemini request. Default is 50. | No | `80` |
@@ -220,7 +220,7 @@ Enable caching by passing all three Skevey inputs under `with:`. Use a Skevey pr
     gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-Omit `source_lang_code` to store source text in Skevey’s default slot. Use it when the source language is explicitly known and should occupy a named source variant. The action reads the declaration directly and can handle source text in any language. With caching enabled, requesting the declared source locale as a target copies the source messages into that output.
+Skevey always stores source text in its default slot. Set `source_lang_code` if you know the source language and want to tell Gemini explicitly. The action can handle source text in any language. With caching enabled, requesting the declared source locale as a target copies the source messages into that output.
 
 ```yaml
 - name: Translate from a declared Spanish source
@@ -236,7 +236,7 @@ Omit `source_lang_code` to store source text in Skevey’s default slot. Use it 
     gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-Skevey stores the source strings and verified translations. The cache is scoped to the consuming repository, source path, Gemini model, prompt version, and source slot. The action only sends missing or stale messages to Gemini and can recreate missing target files from verified cache values. Each locale file requires complete verified values before it is written. The action saves successful translations as soon as each locale finishes its Gemini batches. A later run can reuse that progress after a failure or interruption. The logs show how many translations were persisted and verified per locale, plus how many ARB files were written, unchanged, or skipped.
+Skevey stores the source strings and verified translations. The cache is scoped to the consuming repository, source path, Gemini model, prompt version, and declared source language. The action only sends missing or stale messages to Gemini and can recreate missing target files from verified cache values. Each locale file requires complete verified values before it is written. The action saves successful translations as soon as each locale finishes its Gemini batches. A later run can reuse that progress after a failure or interruption. The logs show how many translations were persisted and verified per locale, plus how many ARB files were written, unchanged, or skipped.
 
 With all three Skevey inputs omitted or empty, the action follows the regular full translation path. Partial configuration and Skevey API errors fail the run.
 

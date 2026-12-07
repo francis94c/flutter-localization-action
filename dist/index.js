@@ -13962,11 +13962,10 @@ function httpFailure(operation, status) {
   return new Error(`Skevey ${operation} failed (HTTP ${status}).`);
 }
 
-async function compare(request, entries, variants, sourceVariant) {
+async function compare(request, entries, variants) {
   const options = {
     required_variants: variants,
     include_cached_values: true,
-    ...(sourceVariant && { reference_variant: sourceVariant }),
   };
   const rows = new Map();
   async function read(entries) {
@@ -14001,7 +14000,7 @@ async function compare(request, entries, variants, sourceVariant) {
         const cached = Object.hasOwn(row.cached_values ?? {}, variant) && row.cached_values[variant];
         if (row.observed_reference.hash !== row.reference_hash || typeof cached?.value !== 'string'
           || cached.data_type !== 'string' || cached.reference?.hash !== row.reference_hash
-          || cached.reference?.variant !== sourceVariant) {
+          || cached.reference?.variant !== undefined) {
           throw new Error('Invalid verified value in Skevey comparison.');
         }
       }
@@ -14016,9 +14015,9 @@ async function compare(request, entries, variants, sourceVariant) {
   return rows;
 }
 
-function mutations(message, sourceVariant, knownRecords) {
+function mutations(message, knownRecords) {
   const { entry, row, generated } = message;
-  const reference = { ...(sourceVariant && { variant: sourceVariant }), hash: row.reference_hash };
+  const reference = { hash: row.reference_hash };
   const items = row.required_variants.filter(variant => generated.has(variant)).map(variant => ({
     key: entry.key,
     variant,
@@ -14029,7 +14028,6 @@ function mutations(message, sourceVariant, knownRecords) {
     items.unshift({
       key: entry.key,
       value: entry.value,
-      ...(sourceVariant && { variant: sourceVariant }),
       if_reference: row.observed_reference,
       // Skevey applies the label only if the record is still new at write time.
       ...(row.reference_status === 'missing_key' && !knownRecords.has(entry.key) && { label: message.arbKey }),
@@ -14038,13 +14036,13 @@ function mutations(message, sourceVariant, knownRecords) {
   return items;
 }
 
-async function persist(request, messages, variant, sourceVariant, knownRecords, onPersisted) {
+async function persist(request, messages, variant, knownRecords, onPersisted) {
   const failures = [];
   let pending = messages;
   for (let attempt = 0; pending.length; attempt++) {
     const conflicts = new Map();
     const byKey = new Map(pending.map(message => [message.entry.key, message]));
-    const groups = pending.map(message => mutations(message, sourceVariant, knownRecords)).filter(group => group.length);
+    const groups = pending.map(message => mutations(message, knownRecords)).filter(group => group.length);
     for (const items of batches(groups, 'items', {}, 100, 2 * 1024 ** 2)) {
       const { status, data } = await request('set', { items });
       if (status !== 200) {
@@ -14088,7 +14086,7 @@ async function persist(request, messages, variant, sourceVariant, knownRecords, 
     pending = [...conflicts.values()];
     if (pending.length) {
       console.log(`[Skevey][${variant}] Rechecking ${pending.length} reference conflicts (retry ${attempt + 1}/${CONFLICT_RETRIES}).`);
-      const rows = await compare(request, pending.map(message => message.entry), [variant], sourceVariant);
+      const rows = await compare(request, pending.map(message => message.entry), [variant]);
       for (const message of pending) {
         const row = rows.get(message.entry.key);
         message.row = row;
@@ -14140,7 +14138,7 @@ async function translateWithSkevey({
       entry.hash = 'sha256-typed-v1:' + (0,external_node_crypto_namespaceObject.createHash)('sha256').update('string\0').update(entry.value).digest('hex');
     }
     console.log(`[Skevey] Checking ${messages.length} messages across ${variants.length} locales.`);
-    const rows = await compare(request, messages.map(message => message.entry), variants, sourceVariant);
+    const rows = await compare(request, messages.map(message => message.entry), variants);
     const knownRecords = new Set();
     let cacheWrites = Promise.resolve();
     async function translateVariant(variant) {
@@ -14173,7 +14171,7 @@ async function translateWithSkevey({
             if (external_node_fs_namespaceObject.readFileSync(sourceFile, 'utf8') !== sourceText) {
               throw new Error('Source ARB changed during translation.');
             }
-            failures.push(...await persist(request, generated, variant, sourceVariant, knownRecords, () => persisted++));
+            failures.push(...await persist(request, generated, variant, knownRecords, () => persisted++));
           } catch (error) {
             failures.push(error.message);
           }

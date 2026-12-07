@@ -9,7 +9,7 @@ inputs:
     description: 'Path to the source ARB file.'
     required: true
   source_lang_code:
-    description: 'Optional source language code. With Skevey this selects the named source slot.'
+    description: 'Optional language code of the source text.'
     required: false
   target_file:
     description: 'Path to output translated ARB file.'
