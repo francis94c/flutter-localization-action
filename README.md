@@ -236,7 +236,7 @@ Omit `source_lang_code` to store source text in Skevey’s default slot. Use it 
     gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-Skevey stores the source strings and verified translations. The cache is scoped to the consuming repository, source path, Gemini model, prompt version, and source slot. The action only sends missing or stale messages to Gemini and can recreate missing target files from verified cache values. Each locale file requires complete verified values before it is written. A failed locale can be retried using the successfully persisted values from the previous run.
+Skevey stores the source strings and verified translations. The cache is scoped to the consuming repository, source path, Gemini model, prompt version, and source slot. The action only sends missing or stale messages to Gemini and can recreate missing target files from verified cache values. Each locale file requires complete verified values before it is written. The action saves successful translations as soon as each locale finishes its Gemini batches. A later run can reuse that progress after a failure or interruption. The logs show how many translations were persisted and verified per locale, plus how many ARB files were written, unchanged, or skipped.
 
 With all three Skevey inputs omitted or empty, the action follows the regular full translation path. Partial configuration and Skevey API errors fail the run.
 
@@ -355,6 +355,23 @@ The action preserves the structure of your ARB files, including metadata. Here's
 - Check GitHub Actions logs to see batch progress
 - Failed batches are retried with increasing delays
 - Consider splitting very large ARB files into smaller modules
+
+## Run locally
+
+With Node.js 20.6 or newer, run these commands from the repository root to create a local configuration on a fresh checkout.
+
+```sh
+mkdir -p local
+cp -n .env.example local/.env
+```
+
+Put your source ARB in `local/`, then edit `local/.env` with your Gemini key and the desired input and output filenames. Fill in all three Skevey inputs to enable caching. The entire `local/` folder is git-ignored. Relative ARB paths resolve inside that folder, and environment variables already exported in your shell take precedence over values in `.env`.
+
+```sh
+bash test.sh
+```
+
+The script runs the checked-in action bundle. With real credentials it makes live requests and writes the configured targets. After editing the action source, run `npm run build` before trying the updated bundle. For mocked tests, run `npm test`.
 
 ## Contributing
 

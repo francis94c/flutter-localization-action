@@ -1,10 +1,13 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-export INPUT_SOURCE_FILE="./app_en.arb"
-export INPUT_TARGET_FILE="./app_es.arb, ./app_fr.arb, ./app_de.arb"
-export INPUT_TARGET_LANG_CODE="es, fr, de"
-export INPUT_PARALLEL="true"
-export INPUT_LLM_MODEL="gemini-3.5-flash"
-export INPUT_BATCH_SIZE="70"
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+local_dir="$repo_dir/local"
 
-node index.js
+if [[ ! -f "$local_dir/.env" ]]; then
+  printf 'Missing %s/.env. From the repository root, run: mkdir -p local && cp .env.example local/.env\n' "$local_dir" >&2
+  exit 1
+fi
+
+cd -- "$local_dir"
+exec node --env-file=.env "$repo_dir/dist/index.js"

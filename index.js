@@ -72,7 +72,7 @@ async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalB
     }
 
     if (options?.validate && translatedValues.some((value, index) => {
-      if (typeof value !== 'string') {
+      if (typeof value !== 'string' || !value.isWellFormed()) {
         return true;
       }
       const signature = placeholderSignature(value);

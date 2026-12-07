@@ -13910,7 +13910,7 @@ function configureSkevey(env) {
   if ([url, project, key].every(value => value === undefined || value === '')) {
     return;
   }
-  if (key) {
+  if (key && env.GITHUB_ACTIONS === 'true') {
     console.log('::add-mask::' + key.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A'));
   }
   if (![url, project, key].every(value => value?.trim())) {
@@ -13970,7 +13970,9 @@ async function compare(request, entries, variants, sourceVariant) {
   };
   const rows = new Map();
   async function read(entries) {
-    const { status, data } = await request('compare', { ...options, entries });
+    const { status, data } = await request('compare', {
+      ...options, entries: entries.map(({ key, value }) => ({ key, value })),
+    });
     if (entries.length > 1 && (status === 413 || (status === 503 && data?.error?.code === 'comparison_deadline'))) {
       const middle = Math.floor(entries.length / 2);
       await read(entries.slice(0, middle));
@@ -13980,17 +13982,18 @@ async function compare(request, entries, variants, sourceVariant) {
     if (status !== 200) {
       throw httpFailure('compare', status);
     }
-    const expected = new Set(entries.map(entry => entry.key));
+    const expected = new Map(entries.map(entry => [entry.key, entry.hash]));
     if (!Array.isArray(data?.entries) || data.entries.length !== expected.size) {
       throw new Error('Invalid Skevey comparison response.');
     }
     for (const row of data.entries) {
-      if (!expected.delete(row?.key) || !HASH.test(row.reference_hash)
+      if (!expected.has(row?.key) || row.reference_hash !== expected.get(row.key)
         || !(row.observed_reference?.missing === true || HASH.test(row.observed_reference?.hash))
         || !Array.isArray(row.required_variants)
         || row.required_variants.some(variant => !variants.includes(variant))) {
         throw new Error('Invalid Skevey comparison row.');
       }
+      expected.delete(row.key);
       for (const variant of variants) {
         if (row.required_variants.includes(variant)) {
           continue;
@@ -14005,14 +14008,15 @@ async function compare(request, entries, variants, sourceVariant) {
       rows.set(row.key, row);
     }
   }
-  for (const batch of batches(entries.map(entry => [entry]), 'entries', options,
+  const byKey = new Map(entries.map(entry => [entry.key, entry]));
+  for (const batch of batches(entries.map(({ key, value }) => [{ key, value }]), 'entries', options,
     Math.min(5000, Math.floor(100000 / Math.max(1, variants.length))), 8 * 1024 ** 2)) {
-    await read(batch);
+    await read(batch.map(entry => byKey.get(entry.key)));
   }
   return rows;
 }
 
-function mutations(message, sourceVariant) {
+function mutations(message, sourceVariant, knownRecords) {
   const { entry, row, generated } = message;
   const reference = { ...(sourceVariant && { variant: sourceVariant }), hash: row.reference_hash };
   const items = row.required_variants.filter(variant => generated.has(variant)).map(variant => ({
@@ -14023,21 +14027,24 @@ function mutations(message, sourceVariant) {
   }));
   if (items.length && row.observed_reference.hash !== row.reference_hash) {
     items.unshift({
-      ...entry,
+      key: entry.key,
+      value: entry.value,
       ...(sourceVariant && { variant: sourceVariant }),
       if_reference: row.observed_reference,
+      // Skevey applies the label only if the record is still new at write time.
+      ...(row.reference_status === 'missing_key' && !knownRecords.has(entry.key) && { label: message.arbKey }),
     });
   }
   return items;
 }
 
-async function persist(request, messages, variants, sourceVariant) {
+async function persist(request, messages, variant, sourceVariant, knownRecords, onPersisted) {
   const failures = [];
   let pending = messages;
   for (let attempt = 0; pending.length; attempt++) {
     const conflicts = new Map();
     const byKey = new Map(pending.map(message => [message.entry.key, message]));
-    const groups = pending.map(message => mutations(message, sourceVariant)).filter(group => group.length);
+    const groups = pending.map(message => mutations(message, sourceVariant, knownRecords)).filter(group => group.length);
     for (const items of batches(groups, 'items', {}, 100, 2 * 1024 ** 2)) {
       const { status, data } = await request('set', { items });
       if (status !== 200) {
@@ -14062,8 +14069,13 @@ async function persist(request, messages, variants, sourceVariant) {
         }
       });
       for (const item of items) {
-        if (item.reference && !failedKeys.has(item.key)) {
+        if (failedKeys.has(item.key)) {
+          continue;
+        }
+        knownRecords.add(item.key);
+        if (item.reference) {
           byKey.get(item.key).verified.set(item.variant, item.value);
+          onPersisted();
         }
       }
     }
@@ -14075,15 +14087,12 @@ async function persist(request, messages, variants, sourceVariant) {
     }
     pending = [...conflicts.values()];
     if (pending.length) {
-      const rows = await compare(request, pending.map(message => message.entry), variants, sourceVariant);
+      console.log(`[Skevey][${variant}] Rechecking ${pending.length} reference conflicts (retry ${attempt + 1}/${CONFLICT_RETRIES}).`);
+      const rows = await compare(request, pending.map(message => message.entry), [variant], sourceVariant);
       for (const message of pending) {
         const row = rows.get(message.entry.key);
-        if (row.reference_hash !== message.row.reference_hash) {
-          message.generated.clear();
-          failures.push('Skevey returned a different source fingerprint during conflict recovery.');
-        }
         message.row = row;
-        useHits(message, variants);
+        useHits(message, [variant]);
       }
     }
   }
@@ -14114,23 +14123,33 @@ async function translateWithSkevey({
   const scope = [repository, external_node_path_namespaceObject.relative(workspace, sourceFile).split(external_node_path_namespaceObject.sep).join('/'),
     model, PROMPT_VERSION, sourceVariant ?? null];
   const messages = Object.entries(arbData)
-    .filter(([key, value]) => key !== '@@locale' && typeof value === 'string')
+    .filter(([key, value]) => !key.startsWith('@') && typeof value === 'string')
     .map(([key, value]) => ({
       arbKey: key,
       entry: { key: 'flutter-l10n:' + (0,external_node_crypto_namespaceObject.createHash)('sha256').update(JSON.stringify([...scope, key])).digest('hex'), value },
-      verified: new Map(),
-      generated: new Map(),
     }));
 
   const failures = [];
+  const verifiedByVariant = new Map();
   if (variants.length && messages.length) {
-    const rows = await compare(request, messages.map(message => message.entry), variants, sourceVariant);
-    for (const message of messages) {
-      message.row = rows.get(message.entry.key);
-      useHits(message, variants);
+    for (const { entry } of messages) {
+      if (!entry.value.isWellFormed()) {
+        throw new Error('Source ARB contains invalid Unicode.');
+      }
+      // Skevey string fingerprints use the original UTF-8 text without JSON encoding or normalization.
+      entry.hash = 'sha256-typed-v1:' + (0,external_node_crypto_namespaceObject.createHash)('sha256').update('string\0').update(entry.value).digest('hex');
     }
+    console.log(`[Skevey] Checking ${messages.length} messages across ${variants.length} locales.`);
+    const rows = await compare(request, messages.map(message => message.entry), variants, sourceVariant);
+    const knownRecords = new Set();
+    let cacheWrites = Promise.resolve();
     async function translateVariant(variant) {
-      const needed = messages.filter(message => message.row.required_variants.includes(variant));
+      const localeMessages = messages.map(message => {
+        const local = { ...message, row: rows.get(message.entry.key), verified: new Map(), generated: new Map() };
+        useHits(local, [variant]);
+        return local;
+      });
+      const needed = localeMessages.filter(message => message.row.required_variants.includes(variant));
       const chunks = chunkArray(needed, batchSize);
       for (const [index, chunk] of chunks.entries()) {
         try {
@@ -14144,6 +14163,29 @@ async function translateWithSkevey({
           await sleep(500);
         }
       }
+
+      const generated = needed.filter(message => message.generated.has(variant));
+      const cacheLocale = async () => {
+        let persisted = 0;
+        if (generated.length) {
+          console.log(`[Skevey][${variant}] Caching ${generated.length} translated messages.`);
+          try {
+            if (external_node_fs_namespaceObject.readFileSync(sourceFile, 'utf8') !== sourceText) {
+              throw new Error('Source ARB changed during translation.');
+            }
+            failures.push(...await persist(request, generated, variant, sourceVariant, knownRecords, () => persisted++));
+          } catch (error) {
+            failures.push(error.message);
+          }
+        }
+        const verified = new Map(localeMessages.filter(message => message.verified.has(variant))
+          .map(message => [message.arbKey, message.verified.get(variant)]));
+        verifiedByVariant.set(variant, verified);
+        console.log(`[Skevey][${variant}] Cache finished: ${persisted} translations persisted, ${verified.size}/${messages.length} verified.`);
+      };
+      // Translation remains parallel, while cache writes and conflict reads run in finish order.
+      cacheWrites = cacheWrites.then(cacheLocale);
+      await cacheWrites;
     }
     if (parallel) {
       await Promise.all(variants.map(translateVariant));
@@ -14151,27 +14193,24 @@ async function translateWithSkevey({
       for (const [index, variant] of variants.entries()) {
         await translateVariant(variant);
         if (index + 1 < variants.length && variants.slice(index + 1).some(next =>
-          messages.some(message => message.row.required_variants.includes(next)))) {
+          messages.some(message => rows.get(message.entry.key).required_variants.includes(next)))) {
           await sleep(1000);
         }
       }
     }
-    try {
-      failures.push(...await persist(request, messages, variants, sourceVariant));
-    } catch (error) {
-      failures.push(error.message);
-    }
   }
 
+  let written = 0;
+  let unchanged = 0;
   for (const [index, target] of targetFiles.entries()) {
     const variant = targetLangCodes[index];
-    if (variant !== sourceVariant && messages.some(message => !message.verified.has(variant))) {
+    if (variant !== sourceVariant && messages.length && verifiedByVariant.get(variant)?.size !== messages.length) {
       failures.push(`No complete verified output for ${variant}.`);
       continue;
     }
     const output = { ...arbData };
     for (const message of messages) {
-      output[message.arbKey] = variant === sourceVariant ? message.entry.value : message.verified.get(variant);
+      output[message.arbKey] = variant === sourceVariant ? message.entry.value : verifiedByVariant.get(variant).get(message.arbKey);
     }
     if (typeof output['@@locale'] === 'string') {
       output['@@locale'] = variant;
@@ -14183,11 +14222,15 @@ async function translateWithSkevey({
     try {
       if (!external_node_fs_namespaceObject.existsSync(target) || external_node_fs_namespaceObject.readFileSync(target, 'utf8') !== content) {
         external_node_fs_namespaceObject.writeFileSync(target, content);
+        written++;
+      } else {
+        unchanged++;
       }
     } catch {
       failures.push(`Could not write the target ARB for ${variant}.`);
     }
   }
+  console.log(`[Skevey] ARB files: ${written} written, ${unchanged} unchanged, ${targetFiles.length - written - unchanged} skipped.`);
   if (failures.length) {
     throw new Error([...new Set(failures)].join(' '));
   }
@@ -14337,7 +14380,7 @@ async function translateBatch(batch, targetLangCode, apiKey, batchNumber, totalB
     }
 
     if (options?.validate && translatedValues.some((value, index) => {
-      if (typeof value !== 'string') {
+      if (typeof value !== 'string' || !value.isWellFormed()) {
         return true;
       }
       const signature = placeholderSignature(value);

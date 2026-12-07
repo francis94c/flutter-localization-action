@@ -92,10 +92,10 @@ test('named source slot and source locale output', t => {
 
 test('interrupted run retains successful locale and retries only the missing variant', t => {
   const action = scenario(t, { arb: { greeting: source.greeting }, locales: ['fr', 'de'] });
-  const first = action.run({ invalid: 'de', interrupt: true });
+  const first = action.run({ interrupt: true }, { INPUT_PARALLEL: 'false' });
   assert.equal(first.status, 23);
   assert.equal(fs.existsSync(action.file('fr.arb')), false);
-  assert.equal(first.gemini.filter(call => call.variant === 'de').length, 4);
+  assert.deepEqual(first.gemini.map(call => call.variant), ['fr']);
   const resumed = action.run();
   assert.equal(resumed.status, 0, resumed.stderr);
   assert.deepEqual(resumed.gemini.map(call => call.variant), ['de']);
@@ -161,17 +161,16 @@ test('checked-in bundle can run a cached source-locale-only invocation', t => {
 
 test('mutation batches keep same-key groups together under the 100-item limit', t => {
   const arb = Object.fromEntries(Array.from({ length: 51 }, (_, index) => ['key_' + index, 'Source ' + index]));
-  const action = scenario(t, { arb, locales: ['fr', 'de'] });
+  const action = scenario(t, { arb });
   const result = action.run();
   assert.equal(result.status, 0, result.stderr);
   const sets = result.calls.filter(call => call.operation === 'set');
-  assert.deepEqual(sets.map(call => call.body.items.length), [99, 54]);
+  assert.deepEqual(sets.map(call => call.body.items.length), [100, 2]);
   for (const call of sets) {
-    for (let index = 0; index < call.body.items.length; index += 3) {
-      const [sourceItem, french, german] = call.body.items.slice(index, index + 3);
+    for (let index = 0; index < call.body.items.length; index += 2) {
+      const [sourceItem, french] = call.body.items.slice(index, index + 2);
       assert.equal(sourceItem.key, french.key);
-      assert.equal(sourceItem.key, german.key);
-      assert.deepEqual(new Set([french.variant, german.variant]), new Set(['fr', 'de']));
+      assert.equal(french.variant, 'fr');
     }
   }
 });
@@ -198,14 +197,15 @@ test('persistent reference conflicts stop after bounded retries', t => {
 });
 
 test('mutation request byte limit counts UTF-8, including the request envelope', t => {
-  const arb = Object.fromEntries(Array.from({ length: 30 }, (_, index) =>
+  const arb = Object.fromEntries(Array.from({ length: 45 }, (_, index) =>
     ['key_' + index, '界'.repeat(9000)]));
-  const action = scenario(t, { arb, locales: ['fr', 'de', 'it', 'ja'] });
+  const action = scenario(t, { arb });
   const result = action.run();
   assert.equal(result.status, 0, result.stderr);
   const sets = result.calls.filter(call => call.operation === 'set');
   assert.ok(sets.every(call => Buffer.byteLength(JSON.stringify(call.body)) <= 2 * 1024 ** 2));
   // The byte cap can force a split even when the item-count cap would fit.
+  assert.equal(sets.length, 2);
   assert.ok(sets[0].body.items.length < 100);
 });
 
@@ -216,4 +216,82 @@ test('empty Skevey action inputs keep caching disabled', t => {
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.calls.map(call => call.operation), ['gemini']);
+});
+
+
+test('parallel locales persist as they finish and recover an already-written reference', t => {
+  const action = scenario(t, { arb: { greeting: source.greeting }, locales: ['fr', 'de'] });
+  const result = action.run({ slow: 'de' });
+  assert.equal(result.status, 0, result.stderr);
+  const writes = result.calls.filter(call => call.operation === 'set');
+  assert.deepEqual(writes.map(call => call.body.items.at(-1).variant), ['fr', 'de', 'de']);
+  assert.deepEqual(writes.at(-1).body.items.map(item => item.variant), ['de']);
+  assert.match(result.stdout, /\[fr\] Cache finished: 1 translations persisted, 1\/1 verified/);
+  assert.ok(result.stdout.indexOf('[fr] Caching') < result.stdout.indexOf('[DE] [Batch 1/1] ✓'));
+  assert.match(result.stdout, /ARB files: 2 written, 0 unchanged, 0 skipped/);
+});
+
+test('incorrect Skevey fingerprints fail before Gemini', t => {
+  const action = scenario(t);
+  const result = action.run({ wrongFingerprint: true });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.calls.map(call => call.operation), ['compare']);
+  assert.match(result.stderr, /Invalid Skevey comparison row/);
+});
+
+test('invalid Unicode source values fail before calling Skevey or Gemini', t => {
+  const action = scenario(t, { arb: { greeting: '\ud800' } });
+  const result = action.run();
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.calls, []);
+  assert.match(result.stderr, /invalid Unicode/);
+});
+
+test('new records use the exact non-English ARB message key as their label', t => {
+  const arb = { '@@locale': 'fr', welcomeTitle: 'Bienvenue', '@welcomeTitle': 'Dashboard context' };
+  const action = scenario(t, { arb, locales: ['es'] });
+  const result = action.run({}, { INPUT_SOURCE_LANG_CODE: 'fr' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.gemini.map(call => call.values), [['Bienvenue']]);
+  const [reference, translation] = result.calls.find(call => call.operation === 'set').body.items;
+  assert.equal(reference.label, 'welcomeTitle');
+  assert.equal(Object.hasOwn(translation, 'label'), false);
+  assert.equal(reference.key, translation.key);
+  assert.deepEqual(action.output('es'), { ...arb, '@@locale': 'es', welcomeTitle: 'es:Bienvenue' });
+});
+
+for (const label of ['Dashboard title', undefined]) {
+  test(`translation updates preserve ${label ? 'dashboard-edited labels' : 'existing unlabeled records'}`, t => {
+    const arb = { welcomeTitle: 'Bienvenue' };
+    const action = scenario(t, { arb, locales: ['es'] });
+    const first = action.run();
+    assert.equal(first.status, 0, first.stderr);
+    const key = first.calls[0].body.entries[0].key;
+    const statePath = action.file('state.json');
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    state.$labels[key] = label;
+    if (label === undefined) {
+      // A record can exist without the requested source slot.
+      delete state[key].$default;
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state));
+    action.writeSource({ welcomeTitle: 'Bienvenue à tous' });
+    const updated = action.run();
+    assert.equal(updated.status, 0, updated.stderr);
+    const items = updated.calls.find(call => call.operation === 'set').body.items;
+    assert.ok(items.every(item => item.key === key && !Object.hasOwn(item, 'label')));
+    assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).$labels[key], label);
+    assert.equal(action.output('es').welcomeTitle, 'es:Bienvenue à tous');
+    assert.equal(action.run().gemini.length, 0);
+  });
+}
+
+test('a concurrent record creation keeps its server-side label', t => {
+  const action = scenario(t, { arb: { welcomeTitle: 'Bienvenue' } });
+  const result = action.run({ concurrentLabel: 'Concurrent title' });
+  assert.equal(result.status, 0, result.stderr);
+  const [reference] = result.calls.find(call => call.operation === 'set').body.items;
+  assert.equal(reference.label, 'welcomeTitle');
+  const state = JSON.parse(fs.readFileSync(action.file('state.json'), 'utf8'));
+  assert.equal(state.$labels[reference.key], 'Concurrent title');
 });
